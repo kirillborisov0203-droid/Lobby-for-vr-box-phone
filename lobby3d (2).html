@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>3D-лобби с трекингом рук</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#17133a;color:#f4f1ff;font:15px/1.4 system-ui,sans-serif;touch-action:none}
+canvas{display:block}
+button{font:inherit;font-weight:600;border:0;border-radius:24px;padding:12px 18px;background:#f4f1ff;color:#17133a}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:12px;padding:32px;background:#17133a;z-index:5}
+#start h1{margin:0;font-size:34px;line-height:1.1}
+#bar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px;justify-content:center}
+#status{position:fixed;top:calc(10px + env(safe-area-inset-top));left:12px;right:130px;text-shadow:0 1px 4px #000}
+#pre{position:fixed;top:calc(10px + env(safe-area-inset-top));right:10px;width:108px;border-radius:12px;background:#0006}
+[hidden]{display:none!important}
+#exit,#gear{position:fixed;top:12px;background:none;color:#fff;font-size:30px}
+#exit{left:max(12px,env(safe-area-inset-left))}
+#gear{right:max(12px,env(safe-area-inset-right))}
+#vrui i{position:fixed;left:calc(50% - 1px);bottom:0;width:2px;height:38%;background:#fff;pointer-events:none}
+#set{position:fixed;top:64px;right:16px;width:240px;padding:14px;border-radius:16px;background:#2b2558}
+#set input{width:100%}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Летающее лобби<br>в облаках</h1>
+  <p>Поворачивайте телефон, чтобы осмотреться. Наведите указательный палец на кнопку и согните его или подержите секунду.</p>
+  <button id="go">Войти в лобби</button>
+</div>
+<div id="status"></div>
+<canvas id="pre" width="216" height="288"></canvas>
+<div id="bar">
+  <button id="vr">VR-режим</button>
+  <button id="center">Центр</button>
+  <button id="flip">Сменить камеру</button>
+</div>
+<div id="vrui" hidden>
+  <button id="exit" aria-label="Выйти из VR">✕</button>
+  <button id="gear" aria-label="Настройки линз">⚙</button>
+  <i></i>
+  <div id="set" hidden>
+    <label>Расстояние между линзами<input id="sep" type="range" min=".25" max=".5" step=".005" value=".325"></label>
+    <label>Изгиб линз<input id="bend" type="range" min="0" max=".4" step=".01" value=".18"></label>
+  </div>
+</div>
+<video id="video" playsinline muted style="position:fixed;width:1px;height:1px;opacity:0"></video>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const $ = id => document.getElementById(id);
+const video = $('video'), pre = $('pre'), pctx = pre.getContext('2d');
+const say = t => $('status').textContent = t;
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+
+/* ---------- сцена ---------- */
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70,1,0.05,100);
+camera.position.set(0,1.6,0);
+scene.add(camera, new THREE.HemisphereLight(0xffffff,0x6a5a9e,2));
+function texture(w,h,paint){
+  const c=document.createElement('canvas'); c.width=w; c.height=h; paint(c.getContext('2d'));
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; return t;
+}
+function gradient(g,x,y,x2,y2,colors){const q=g.createLinearGradient(x,y,x2,y2);colors.forEach((c,i)=>q.addColorStop(i/(colors.length-1),c));return q;}
+const sky=texture(4,512,g=>{g.fillStyle=gradient(g,0,0,0,512,['#070620','#1d1750','#5b3b8f','#ff8fa3','#ffc58a','#3a2766','#130f30']);g.fillRect(0,0,4,512);});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(60,32,24),new THREE.MeshBasicMaterial({map:sky,side:THREE.BackSide})));
+const stars=Array.from({length:900},()=>new THREE.Vector3().randomDirection().multiplyScalar(55)).filter(p=>p.y>8);
+scene.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(stars),new THREE.PointsMaterial({color:0xffffff,size:.22})));
+
+const mat=(c,e=0)=>new THREE.MeshStandardMaterial({color:c,emissive:c,emissiveIntensity:e,roughness:.45,metalness:.3,flatShading:true});
+function add(geo,m,x,y,z,parent=scene){const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);parent.add(o);return o;}
+function island(x,y,z,r){
+  const g=new THREE.Group(); g.position.set(x,y,z); g.userData.y=y; scene.add(g);
+  add(new THREE.CylinderGeometry(r,r*.92,r*.14,48),mat(0x6c66a8),0,0,0,g);
+  add(new THREE.ConeGeometry(r*.92,r*1.2,11),mat(0x2e2358),0,-r*.67,0,g).rotation.x=Math.PI;
+  for(const k of [1,.7,.4]) add(new THREE.TorusGeometry(r*k,.018,6,64),mat(0x7df9ff,1),0,r*.075,0,g).rotation.x=Math.PI/2;
+  return g;
+}
+const platform=island(0,-.3,0,3.2);
+const islands=[[-9,1,-12,1.6],[10,3,-9,1.1],[-12,-2,4,2],[8,-1,10,1.4],[1,6,-18,2.2]].map(a=>island(...a));
+const puff=texture(128,128,g=>{
+  const q=g.createRadialGradient(64,64,4,64,64,64);
+  q.addColorStop(0,'rgba(255,215,235,.8)'); q.addColorStop(1,'rgba(255,215,235,0)');
+  g.fillStyle=q; g.fillRect(0,0,128,128);
+});
+const clouds=Array.from({length:44},(_,i)=>{
+  const c=new THREE.Sprite(new THREE.SpriteMaterial({map:puff,transparent:true,opacity:.65,depthWrite:false}));
+  c.position.set((i%2?1:-1)*(6+Math.random()*14),-8+Math.random()*12,-30+Math.random()*60);
+  c.scale.set(5+Math.random()*4,2+Math.random()*1.5,1); scene.add(c); return c;
+});
+
+/* ---------- меню ---------- */
+let tab=2, tube=false, clip=null, hot=null, progress=0, note='', cool=0;
+const TABS=[['🎮','Игры'],['🛒','Магазин'],['✨','Приложения']];
+const CLIPS=[['Космос','#3a1c71','#d76d77'],['Природа','#134e5e','#71b280'],['Музыка','#8e2de2','#ff6a88'],['Горы','#2c3e50','#4ca1af'],['Океан','#0052d4','#65c7f7'],['Город','#42275a','#f7971e']];
+function makePanel(paint){
+  const c=document.createElement('canvas'); c.width=1600; c.height=900;
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=8;
+  const mesh=add(new THREE.PlaneGeometry(3,1.6875),new THREE.MeshBasicMaterial({map:t,transparent:true}),0,1.6,-2.2);
+  return {mesh,g:c.getContext('2d'),t,paint,zones:[]};
+}
+function box(g,x,y,w,h,fill,r=36){g.fillStyle=fill;g.beginPath();g.roundRect(x,y,w,h,r);g.fill();}
+function text(g,t,x,y,size,color='#fff',align='center'){g.fillStyle=color;g.font=`600 ${size}px system-ui`;g.textAlign=align;g.textBaseline='middle';g.fillText(t,x,y);}
+function button(P,id,x,y,w,h,colors){
+  const g=P.g; P.zones.push({id,x,y,w,h});
+  box(g,x,y,w,h,gradient(g,x,y,x+w,y+h,colors));
+  if(hot===id){g.strokeStyle='#fff';g.lineWidth=8;g.stroke();g.fillStyle='#fff';g.fillRect(x+36,y+h-18,(w-72)*progress,8);}
+}
+function play(g,x,y,r){g.fillStyle='#fff';g.beginPath();g.moveTo(x-r*.6,y-r);g.lineTo(x+r,y);g.lineTo(x-r*.6,y+r);g.fill();}
+const menu=makePanel((P,g)=>{
+  box(g,0,0,380,900,'rgba(255,255,255,.06)',48);
+  text(g,'Моё лобби',48,80,50,'#fff','left');
+  TABS.forEach(([icon,name],i)=>{
+    button(P,'tab'+i,30,160+i*170,320,140,i===tab?['#7b5cff','#c45cff']:['#2b2558','#2b2558']);
+    text(g,icon+'  '+name,62,230+i*170,38,'#fff','left');
+  });
+  text(g,new Date().toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'}),48,830,54,'#b9b3e6','left');
+  text(g,TABS[tab][1],440,100,68,'#fff','left');
+  for(let i=0;i<3;i++){
+    const x=440+i*380, app=tab===2&&i===0;
+    button(P,app?'tube':'soon'+i,x,200,340,500,app?['#ff4e50','#8b1e6b']:['#35306b','#1f1b45']);
+    if(app){play(g,x+170,390,70);text(g,'Horizon Tube',x+170,590,44);}
+    else{text(g,TABS[tab][0],x+170,390,110);text(g,'Скоро',x+170,590,44,'#b9b3e6');}
+  }
+  text(g,note,1010,800,40,'#b9b3e6');
+});
+const win=makePanel((P,g)=>{
+  box(g,48,40,110,80,'#ff3d4f',22); play(g,103,80,22);
+  text(g,'Horizon Tube',190,82,58,'#fff','left');
+  button(P,'close',1420,30,140,110,['#4a447f','#332e63']); text(g,'✕',1490,85,54);
+  if(clip===null) CLIPS.forEach(([name,a,b],i)=>{
+    const x=48+(i%3)*512, y=180+Math.floor(i/3)*350;
+    button(P,'v'+i,x,y,480,320,[a,b]); play(g,x+240,y+130,48); text(g,name,x+36,y+270,42,'#fff','left');
+  });
+  else{
+    box(g,200,160,1200,570,'#000'); play(g,800,420,80);
+    text(g,CLIPS[clip][0]+': видео пока не подключено',800,640,40,'#b9b3e6');
+    button(P,'back',600,755,400,115,['#7b5cff','#c45cff']); text(g,'Назад',800,812,46);
+  }
+});
+const panels=[menu,win];
+function draw(){
+  for(const P of panels){
+    const g=P.g; P.zones=[]; g.clearRect(0,0,1600,900);
+    box(g,0,0,1600,900,gradient(g,0,0,1600,900,['rgba(40,32,86,.95)','rgba(14,12,36,.95)']),48);
+    g.strokeStyle='rgba(255,255,255,.22)';g.lineWidth=4;g.stroke();
+    P.paint(P,g); P.t.needsUpdate=true;
+  }
+}
+function press(id){
+  const now=performance.now();
+  if(!id || now<cool) return;
+  cool=now+700; note=''; hot=null; progress=0;
+  if(id.startsWith('tab')) tab=+id[3];
+  else if(id==='tube'){tube=true; clip=null;}
+  else if(id==='close') tube=false;
+  else if(id==='back') clip=null;
+  else if(id[0]==='v') clip=+id[1];
+  else note='Этот раздел пока пустой';
+  draw();
+}
+const ray=new THREE.Raycaster();
+function hit(x,y){
+  camera.updateMatrixWorld();
+  ray.setFromCamera({x,y},camera);
+  const h=ray.intersectObjects(panels.filter(P=>P.mesh.visible).map(P=>P.mesh))[0];
+  if(!h) return null;
+  const P=panels.find(P=>P.mesh===h.object), px=h.uv.x*1600, py=(1-h.uv.y)*900;
+  return {point:h.point, id:P.zones.find(z=>px>z.x&&px<z.x+z.w&&py>z.y&&py<z.y+z.h)?.id ?? null};
+}
+function act(st,r,straight,limit){
+  const now=performance.now(), bent=st.bent?straight<.92:straight<.8, id=r?.id??null;
+  st.point=r?.point; st.limit=limit;
+  if(!bent){
+    if(id!==st.hover){st.hover=id; st.since=now; st.fired=false;}
+    if(id && straight>.9) st.aim={id,t:now};
+    if(id && !st.fired && now-st.since>limit){st.fired=true; press(id);}
+  }else if(!st.bent && st.aim && now-st.aim.t<400){st.fired=true; press(st.aim.id);}
+  st.bent=bent;
+}
+const cursor=add(new THREE.RingGeometry(.018,.032,24),new THREE.MeshBasicMaterial({color:0xffffff,depthTest:false}),0,0,0);
+cursor.renderOrder=8; cursor.visible=false;
+draw(); win.mesh.visible=false;
+
+/* ---------- гироскоп и свайп ---------- */
+let orient=null, yaw=0, pitch=0, needCenter=true;
+const euler=new THREE.Euler(), qDev=new THREE.Quaternion(), qYaw=new THREE.Quaternion();
+const q1=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2), qz=new THREE.Quaternion();
+const rad=THREE.MathUtils.degToRad;
+function onOrient(e){ if(e.alpha!==null) orient=e; }
+function look(){
+  if(!orient){ camera.rotation.set(pitch,yaw,0,'YXZ'); return; }
+  euler.set(rad(orient.beta),rad(orient.alpha),-rad(orient.gamma),'YXZ');
+  const angle=rad(screen.orientation?.angle ?? window.orientation ?? 0);
+  qDev.setFromEuler(euler).multiply(q1).multiply(qz.setFromAxisAngle(V(0,0,1),-angle));
+  if(needCenter){ const f=V(0,0,-1).applyQuaternion(qDev); yaw=-Math.atan2(-f.x,-f.z); needCenter=false; }
+  camera.quaternion.copy(qYaw.setFromAxisAngle(V(0,1,0),yaw)).multiply(qDev);
+}
+let last=null;
+const cv=renderer.domElement;
+let down=null;
+cv.onpointerdown=e=>{down=e; last=e; cv.setPointerCapture(e.pointerId);};
+cv.onpointercancel=()=>last=null;
+cv.onpointerup=e=>{
+  last=null;
+  if(down && Math.hypot(e.clientX-down.clientX,e.clientY-down.clientY)<10) press((vr?hit(0,0):hit(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2))?.id);
+};
+cv.onpointermove=e=>{
+  if(!last) return;
+  yaw+=(e.clientX-last.clientX)*.005;
+  pitch=THREE.MathUtils.clamp(pitch+(e.clientY-last.clientY)*.005,-1.4,1.4);
+  last=e;
+};
+
+/* ---------- камера и нейросеть ---------- */
+let landmarker=null, facing='environment', stream=null;
+async function startCamera(){
+  stream?.getTracks().forEach(t=>t.stop());
+  if(!navigator.mediaDevices) throw new Error('откройте страницу по https://');
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  video.srcObject=stream;
+  await video.play();
+}
+async function loadAI(){
+  const {FilesetResolver,HandLandmarker}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  const make=delegate=>HandLandmarker.createFromOptions(files,{
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate},
+    runningMode:'VIDEO',numHands:2});
+  landmarker=await make('GPU').catch(()=>make('CPU'));
+}
+
+/* ---------- руки ---------- */
+const BONES=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const hands=[0x5ef2c2,0xffd166].map(color=>{
+  const group=new THREE.Group(); group.visible=false; camera.add(group);
+  const m=new THREE.MeshBasicMaterial({color,depthTest:false,fog:false});
+  const ball=new THREE.SphereGeometry(.014,8,6);
+  const joints=Array.from({length:21},()=>{const o=new THREE.Mesh(ball,m);o.renderOrder=10;group.add(o);return o;});
+  const geo=new THREE.BufferGeometry().setAttribute('position',new THREE.BufferAttribute(new Float32Array(BONES.length*6),3));
+  const lines=new THREE.LineSegments(geo,new THREE.LineBasicMaterial({color,depthTest:false}));
+  lines.frustumCulled=false; lines.renderOrder=9; group.add(lines);
+  joints[8].scale.setScalar(2.2);
+  return {group,joints,lines,hover:null,since:0,fired:false,bent:false,aim:null};
+});
+
+function release(h){ h.hover=h.aim=null; h.fired=h.bent=false; }
+
+function updateHand(h,lm,world){
+  const vw=video.videoWidth, vh=video.videoHeight;
+  const va=vw/vh, sa=camera.aspect, kx=Math.max(1,va/sa), ky=Math.max(1,sa/va);
+  const mirror=facing==='user'?-1:1;
+  const D=1, hh=D*Math.tan(rad(camera.fov/2)), hw=hh*sa;
+  const ndc=p=>[(p.x-.5)*2*kx*mirror,(.5-p.y)*2*ky];
+  const fresh=!h.group.visible;
+  lm.forEach((p,i)=>{
+    const [x,y]=ndc(p), t=V(x*hw,y*hh,-D-p.z*hw*kx);
+    fresh ? h.joints[i].position.copy(t) : h.joints[i].position.lerp(t,.6);
+  });
+  h.group.visible=true;
+  const pos=h.lines.geometry.attributes.position;
+  BONES.flat().forEach((j,i)=>{const p=h.joints[j].position;pos.setXYZ(i,p.x,p.y,p.z);});
+  pos.needsUpdate=true;
+
+  const d=(a,b)=>Math.hypot(world[a].x-world[b].x,world[a].y-world[b].y,world[a].z-world[b].z);
+  act(h,hit(...ndc(lm[8])),d(5,8)/(d(5,6)+d(6,7)+d(7,8)),1000);
+}
+
+function drawPreview(list){
+  const w=pre.width, h=Math.round(w*video.videoHeight/video.videoWidth);
+  if(pre.height!==h) pre.height=h;
+  pctx.save();
+  if(facing==='user'){pctx.translate(w,0);pctx.scale(-1,1);}
+  pctx.drawImage(video,0,0,w,h);
+  list.forEach((lm,i)=>{pctx.fillStyle=i?'#ffd166':'#5ef2c2';lm.forEach(p=>pctx.fillRect(p.x*w-3,p.y*h-3,6,6));});
+  pctx.restore();
+}
+
+let lastTime=-1;
+function track(){
+  if(!landmarker || video.readyState<2 || video.currentTime===lastTime) return;
+  lastTime=video.currentTime;
+  const result=landmarker.detectForVideo(video,performance.now()), list=result.landmarks;
+  drawPreview(list);
+  hands.forEach((h,i)=>{
+    if(list[i]) updateHand(h,list[i],result.worldLandmarks[i]);
+    else { h.group.visible=false; release(h); }
+  });
+  say(list.length ? 'Рук в кадре: '+list.length : 'Покажите руку в камеру');
+}
+
+let vr=false, sep=.325, lensW=1, lensH=1;
+const stereo=new THREE.StereoCamera(); stereo.eyeSep=.064;
+const rt=new THREE.WebGLRenderTarget(2,2,{samples:4});
+const lens=new THREE.ShaderMaterial({
+  uniforms:{t:{value:rt.texture},k:{value:.18}},
+  vertexShader:'varying vec2 u;void main(){u=uv;gl_Position=vec4(position.xy,0.,1.);}',
+  fragmentShader:`uniform sampler2D t;uniform float k;varying vec2 u;
+    void main(){vec2 p=u*2.-1.;vec2 s=p*(1.+k*dot(p,p));
+      if(abs(s.x)>1.||abs(s.y)>1.)discard;
+      gl_FragColor=texture2D(t,s*.5+.5);
+      #include <colorspace_fragment>
+    }`
+});
+const quad=new THREE.Scene(); quad.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),lens));
+const flat=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+function resize(){
+  renderer.setSize(innerWidth,innerHeight);
+  lensH=innerHeight*.86; lensW=Math.min(lensH*.8,innerWidth*.47);
+  camera.aspect=vr?lensW/lensH:innerWidth/innerHeight;
+  camera.fov=vr?90:camera.aspect<1?75:60;
+  camera.updateProjectionMatrix();
+  const q=Math.min(devicePixelRatio,2);
+  rt.setSize(Math.round(lensW*q),Math.round(lensH*q));
+}
+addEventListener('resize',resize); resize();
+function render(){
+  if(!vr){renderer.render(scene,camera);return;}
+  camera.updateMatrixWorld(); stereo.update(camera);
+  renderer.setClearColor(0); renderer.clear();
+  const gap=Math.max(innerWidth*sep,lensW+4);
+  [stereo.cameraL,stereo.cameraR].forEach((eye,i)=>{
+    renderer.setRenderTarget(rt); renderer.render(scene,eye);
+    renderer.setRenderTarget(null);
+    renderer.setViewport(innerWidth/2+(i?gap:-gap)/2-lensW/2,(innerHeight-lensH)/2,lensW,lensH);
+    renderer.autoClear=false; renderer.render(quad,flat); renderer.autoClear=true;
+    renderer.setViewport(0,0,innerWidth,innerHeight);
+  });
+}
+
+const gaze={};
+let prev=0, minute=-1;
+renderer.setAnimationLoop(t=>{
+  const dt=Math.min(.05,(t-prev)/1000); prev=t;
+  clouds.forEach(c=>{c.position.z+=dt*3; if(c.position.z>30) c.position.z=-30;});
+  islands.forEach((o,i)=>o.position.y=o.userData.y+Math.sin(t*.0007+i*2)*.5);
+  platform.position.y=-.3+Math.sin(t*.001)*.04;
+  camera.position.y=1.6+Math.sin(t*.001)*.04;
+
+  // при открытом Horizon Tube главное меню отъезжает влево
+  const k=vr?1:Math.min(1,camera.aspect*1.1), ease=1-Math.pow(.002,dt);
+  menu.mesh.position.lerp(tube?V(-2.6,1.6,-1.2):V(0,1.6,-2.2),ease);
+  menu.mesh.rotation.y+=((tube?1.1:0)-menu.mesh.rotation.y)*ease;
+  menu.mesh.scale.setScalar(k*(tube?.75:1));
+  if(tube && !win.mesh.visible) win.mesh.scale.setScalar(k*.5);
+  win.mesh.visible=tube;
+  win.mesh.scale.lerp(V(k,k,k),ease);
+
+  look();
+  track();
+  const seen=hands.filter(h=>h.group.visible);
+  if(vr && !seen.length) act(gaze,hit(0,0),1,1600); else gaze.hover=gaze.point=null;
+  const who=seen.find(h=>h.hover) || seen[0] || gaze;
+  cursor.visible=!!who.point;
+  if(who.point){cursor.position.copy(who.point); cursor.quaternion.copy(camera.quaternion);}
+  const nextHot=who.hover||null;
+  const nextP=nextHot&&!who.fired?Math.min(10,Math.floor((performance.now()-who.since)/who.limit*10))/10:0;
+  const m=new Date().getMinutes();
+  if(nextHot!==hot || nextP!==progress || m!==minute){hot=nextHot; progress=nextP; minute=m; draw();}
+  render();
+});
+
+function setVR(on){
+  vr=on; needCenter=true;
+  $('vrui').hidden=!on; $('set').hidden=true;
+  for(const id of ['bar','pre','status']) $(id).hidden=on;
+  resize();
+}
+$('vr').onclick=async()=>{
+  setVR(true);
+  try{await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape');}catch(e){}
+  setTimeout(()=>{needCenter=true;},800);
+  if(facing==='user') $('flip').click();
+};
+$('exit').onclick=()=>{setVR(false); if(document.fullscreenElement) document.exitFullscreen();};
+$('gear').onclick=()=>{$('set').hidden=!$('set').hidden;};
+$('sep').oninput=e=>sep=+e.target.value;
+$('bend').oninput=e=>lens.uniforms.k.value=+e.target.value;
+
+/* ---------- кнопки ---------- */
+$('go').onclick=async()=>{
+  // iOS разрешает запрос гироскопа только сразу по нажатию
+  const D=window.DeviceOrientationEvent;
+  const perm=D?.requestPermission ? D.requestPermission().catch(()=>'denied') : Promise.resolve('granted');
+  $('start').style.display='none';
+  if(await perm==='granted') addEventListener('deviceorientation',onOrient);
+  try{
+    say('Включаю камеру…'); await startCamera();
+    say('Загружаю нейросеть…'); await loadAI();
+    say('Покажите руку в камеру');
+  }catch(e){ say('Трекинг не запустился: '+(e.message||e.name)+'. Осматриваться всё равно можно.'); }
+};
+$('center').onclick=()=>{needCenter=true; if(!orient) yaw=pitch=0;};
+$('flip').onclick=async()=>{
+  facing=facing==='user'?'environment':'user';
+  hands.forEach(h=>{h.group.visible=false;release(h);});
+  try{await startCamera();}catch(e){say('Камера не переключилась: '+e.message);}
+};
+</script>
+</body>
+</html>
